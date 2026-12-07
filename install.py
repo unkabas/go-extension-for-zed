@@ -13,6 +13,7 @@ import stat
 import platform
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 from rust_build import build_extension
@@ -23,6 +24,7 @@ TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 DECODER = json.JSONDecoder()
 PACKAGE_TEST_TASK = "Go: Test current package"
 EXTENSION_ID = 'go-package-on-open'
+REPOSITORY = 'https://github.com/unkabas/go-extension-for-zed'
 ICON_THEME = 'Go Workbench'
 ICON_THEMES = {'workbench': ICON_THEME, 'ascii': 'Go Workbench ASCII'}
 
@@ -300,6 +302,45 @@ def build_go_server(go, workdir):
     return compiled
 
 
+def release_info(source):
+    match = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$',
+                      (source / 'extension.toml').read_text(), re.MULTILINE)
+    if not match:
+        raise RuntimeError('The extension manifest is missing a release version.')
+    system = {'Darwin': 'darwin', 'Linux': 'linux'}.get(platform.system())
+    machine = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64', 'amd64': 'amd64'}.get(platform.machine())
+    if not system or not machine:
+        raise RuntimeError('There is no prebuilt release for this operating system or architecture.')
+    return 'v' + match[1], f'{system}-{machine}'
+
+
+def release_binaries(source, archive_arg, workdir):
+    version, target = release_info(source)
+    if archive_arg:
+        archive = Path(archive_arg).expanduser()
+    else:
+        asset = f'go-extension-for-zed-{target}.tar.gz'
+        archive = Path(workdir) / asset
+        subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error',
+                        '--connect-timeout', '15', '--max-time', '120', '--output', archive,
+                        f'{REPOSITORY}/releases/download/{version}/{asset}'], check=True)
+    with tarfile.open(archive, 'r:gz') as package:
+        members = {member.name: member for member in package}
+        for name, limit in {'VERSION': 64, 'PLATFORM': 64, 'zed-go': 64 << 20, 'extension.wasm': 32 << 20}.items():
+            member = members.get(name)
+            if member is None or not member.isfile() or not 0 < member.size <= limit:
+                raise RuntimeError(f'Invalid {name} in release archive {archive}.')
+        if package.extractfile(members['VERSION']).read().strip() != version.encode():
+            raise RuntimeError(f'Use a release archive for {version} with this checkout.')
+        if package.extractfile(members['PLATFORM']).read().strip() != target.encode():
+            raise RuntimeError(f'Use a release archive for {target} on this machine.')
+        binary = package.extractfile(members['zed-go']).read()
+        wasm = package.extractfile(members['extension.wasm']).read()
+    if wasm[:8] != b'\x00asm\x0d\x00\x01\x00':
+        raise RuntimeError('The release archive does not contain a Zed WebAssembly component.')
+    return binary, wasm
+
+
 def install_go_tools(go, extension, extension_link, dry_run):
     if not extension_link.is_symlink() or not (extension / 'extension.wasm').is_file():
         raise RuntimeError('Install the full Zed Go profile before upgrading the Go tools.')
@@ -331,10 +372,14 @@ def main():
     modes.add_argument('--icons-only', action='store_true', help='update the icon theme without rebuilding Go or Rust')
     parser.add_argument('--icon-theme', choices=ICON_THEMES, help='update the icons and select a theme')
     modes.add_argument('--go-tools-only', action='store_true', help='rebuild only the native Go server for the installed extension')
+    parser.add_argument('--release', nargs='?', const='', metavar='ARCHIVE',
+                        help='install a prebuilt release, optionally from a local archive')
     parser.add_argument('--skip-gopls', action='store_true', help='skip downloading gopls')
     parser.add_argument('--zed-data-dir', type=Path, default=zed_data_dir(),
                         help='Zed data directory (use the same path for Zed --user-data-dir)')
     args = parser.parse_args()
+    if args.release is not None and (args.icons_only or args.icon_theme or args.go_tools_only):
+        parser.error('--release requires a full or extension-only install')
     if platform.system() not in ('Darwin', 'Linux'):
         parser.error('This installer supports macOS and Linux.')
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'zed'
@@ -364,6 +409,9 @@ def main():
     download_gopls = not (gopls or cached_gopls or args.skip_gopls)
     changes, binary = config_changes(config, zshrc, gobin, gopls, extension_only=args.extension_only)
     if args.dry_run:
+        if args.release is not None:
+            version, target = release_info(source)
+            print(f'Would install release {version} for {target}')
         for path in [*changes, binary, extension_link]:
             print(f'Would update {path}')
         if download_gopls:
@@ -371,9 +419,13 @@ def main():
         return
 
     with tempfile.TemporaryDirectory() as workdir:
-        print('Building the Go server and Zed extension…', flush=True)
-        compiled = build_go_server(go, workdir)
-        compiled_extension = build_extension(source, Path(workdir))
+        if args.release is None:
+            print('Building the Go server and Zed extension…', flush=True)
+            binary_data = build_go_server(go, workdir).read_bytes()
+            wasm_data = build_extension(source, Path(workdir)).read_bytes()
+        else:
+            print('Loading the prebuilt Go server and Zed extension…', flush=True)
+            binary_data, wasm_data = release_binaries(source, args.release, workdir)
         if download_gopls:
             result = subprocess.run([go, 'install', 'golang.org/x/tools/gopls@latest'], cwd=workdir)
             candidate = gobin / 'gopls'
@@ -388,9 +440,7 @@ def main():
             if path.exists():
                 backup = backups / ('shell/.zshrc' if path == zshrc else path.relative_to(config))
                 atomic_write(backup, path.read_bytes(), 0o600)
-        binary_data = compiled.read_bytes()
         wasm = extension / 'extension.wasm'
-        wasm_data = compiled_extension.read_bytes()
         rebuild = (not binary.is_file() or binary.read_bytes() != binary_data
                    or not wasm.is_file() or wasm.read_bytes() != wasm_data)
         atomic_write(binary, binary_data, 0o755)
@@ -408,5 +458,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

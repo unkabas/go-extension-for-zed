@@ -28,20 +28,7 @@ func interfaceCandidates(analysis *goAnalysis) []interfaceCandidate {
 	ast.PreorderStack(analysis.active.ast, nil, func(node ast.Node, stack []ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.ReturnStmt:
-			var signature *types.Signature
-			for i := len(stack) - 1; i >= 0; i-- {
-				switch parent := stack[i].(type) {
-				case *ast.FuncDecl:
-					if obj := info.Defs[parent.Name]; obj != nil {
-						signature, _ = obj.Type().(*types.Signature)
-					}
-				case *ast.FuncLit:
-					signature, _ = info.TypeOf(parent.Type).(*types.Signature)
-				default:
-					continue
-				}
-				break
-			}
+			signature := enclosingSignature(info, stack)
 			if signature != nil && signature.Results().Len() == len(node.Results) {
 				for i, expr := range node.Results {
 					add(expr, signature.Results().At(i).Type())
@@ -80,6 +67,23 @@ func interfaceCandidates(analysis *goAnalysis) []interfaceCandidate {
 		return true
 	})
 	return candidates
+}
+
+func enclosingSignature(info *types.Info, stack []ast.Node) *types.Signature {
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch node := stack[i].(type) {
+		case *ast.FuncDecl:
+			if obj := info.Defs[node.Name]; obj != nil {
+				signature, _ := obj.Type().(*types.Signature)
+				return signature
+			}
+			return nil
+		case *ast.FuncLit:
+			signature, _ := info.TypeOf(node.Type).(*types.Signature)
+			return signature
+		}
+	}
+	return nil
 }
 
 func addCallArguments(call *ast.CallExpr, signature *types.Signature, add func(ast.Expr, types.Type)) {
@@ -143,31 +147,8 @@ func implementInterfaces(analysis *goAnalysis) []goAction {
 func implementInterface(analysis *goAnalysis, candidate interfaceCandidate) (goAction, bool) {
 	var action goAction
 	actual := analysis.info.TypeOf(candidate.expr)
-	if actual == nil {
-		return action, false
-	}
-	base := types.Unalias(actual)
-	pointer, isPointer := base.(*types.Pointer)
-	if isPointer {
-		base = types.Unalias(pointer.Elem())
-	}
-	named, ok := base.(*types.Named)
-	if !ok || named.Obj().Pkg() != analysis.pkg || named.Obj().Parent() != analysis.pkg.Scope() || named.TypeParams().Len() != 0 {
-		return action, false
-	}
-	switch t := named.Underlying().(type) {
-	case *types.Interface, *types.Pointer:
-		return action, false
-	case *types.Basic:
-		if t.Kind() == types.UnsafePointer {
-			return action, false
-		}
-	}
-	if types.Implements(actual, candidate.expected.Underlying().(*types.Interface)) {
-		return action, false
-	}
-	target := analysis.buffers[analysis.files.PositionFor(named.Obj().Pos(), false).Filename]
-	if target.ast == nil {
+	named, isPointer, target := receiverDeclaration(analysis, actual)
+	if named == nil || types.Implements(actual, candidate.expected.Underlying().(*types.Interface)) {
 		return action, false
 	}
 
@@ -235,6 +216,34 @@ func implementInterface(analysis *goAnalysis, candidate interfaceCandidate) (goA
 	return action, true
 }
 
+func receiverDeclaration(analysis *goAnalysis, actual types.Type) (*types.Named, bool, goBuffer) {
+	if actual == nil {
+		return nil, false, goBuffer{}
+	}
+	base := types.Unalias(actual)
+	pointer, isPointer := base.(*types.Pointer)
+	if isPointer {
+		base = types.Unalias(pointer.Elem())
+	}
+	named, ok := base.(*types.Named)
+	if !ok || named.Obj().Pkg() != analysis.pkg || named.Obj().Parent() != analysis.pkg.Scope() || named.TypeParams().Len() != 0 {
+		return nil, false, goBuffer{}
+	}
+	switch t := named.Underlying().(type) {
+	case *types.Interface, *types.Pointer:
+		return nil, false, goBuffer{}
+	case *types.Basic:
+		if t.Kind() == types.UnsafePointer {
+			return nil, false, goBuffer{}
+		}
+	}
+	target := analysis.buffers[analysis.files.PositionFor(named.Obj().Pos(), false).Filename]
+	if target.ast == nil {
+		return nil, false, goBuffer{}
+	}
+	return named, isPointer, target
+}
+
 func stubSignature(signature *types.Signature) *types.Signature {
 	params := unshadowPanic(signature.Params())
 	results := unshadowPanic(signature.Results())
@@ -256,9 +265,9 @@ func unshadowPanic(tuple *types.Tuple) *types.Tuple {
 func signatureAccessible(t types.Type, pkg *types.Package) bool {
 	switch t := t.(type) {
 	case *types.Named:
-		return accessibleObject(t.Obj(), pkg) && accessibleTypeArgs(t.TypeArgs(), pkg)
+		return accessibleTypeName(t.Obj(), pkg) && accessibleTypeArgs(t.TypeArgs(), pkg)
 	case *types.Alias:
-		return accessibleObject(t.Obj(), pkg) && accessibleTypeArgs(t.TypeArgs(), pkg)
+		return accessibleTypeName(t.Obj(), pkg) && accessibleTypeArgs(t.TypeArgs(), pkg)
 	case *types.TypeParam:
 		return false
 	case *types.Signature:
@@ -313,6 +322,10 @@ func accessibleTypeArgs(args *types.TypeList, pkg *types.Package) bool {
 	return true
 }
 
+func accessibleTypeName(name *types.TypeName, pkg *types.Package) bool {
+	return accessibleObject(name, pkg) && (name.Pkg() == nil || name.Parent() == name.Pkg().Scope())
+}
+
 func accessibleObject(obj types.Object, pkg *types.Package) bool {
 	return obj.Pkg() == nil || obj.Pkg() == pkg || obj.Exported()
 }
@@ -327,6 +340,9 @@ type methodImports struct {
 
 func newMethodImports(analysis *goAnalysis, buffer goBuffer) *methodImports {
 	imports := &methodImports{pkg: analysis.pkg, names: make(map[string]string), occupied: make(map[string]bool)}
+	if buffer.ast == nil {
+		return imports
+	}
 	for _, spec := range buffer.ast.Imports {
 		path, err := strconv.Unquote(spec.Path.Value)
 		if err != nil {

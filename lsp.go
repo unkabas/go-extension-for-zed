@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type lspMessage struct {
@@ -31,7 +33,11 @@ const (
 	addFieldCommand           = "go-package-on-open.add-field"
 	implementInterfaceCommand = "go-package-on-open.implement-interface"
 	testCommand               = "go-package-on-open.test"
+	createMethodCommand       = "go-package-on-open.create-method"
+	fakeCommand               = "go-package-on-open.fake"
 )
+
+var goCommands = []string{addFieldCommand, implementInterfaceCommand, testCommand, createMethodCommand, fakeCommand}
 
 type clientOptions struct {
 	edit    bool
@@ -67,6 +73,7 @@ type goAction struct {
 	quickFix  bool
 	create    bool
 	open      *goLocation
+	run       *testRun
 }
 
 func (action goAction) command(doc lspDocument) map[string]any {
@@ -81,8 +88,23 @@ type pendingAction struct {
 	action  goAction
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	io.Writer
+}
+
+func (writer *lockedWriter) Write(data []byte) (int, error) {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	return writer.Writer.Write(data)
+}
+
 func serveGoPackages(input io.Reader, output io.Writer) error {
 	reader := bufio.NewReader(input)
+	output = &lockedWriter{Writer: output}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runner := testRunner{ctx: ctx, output: output, active: make(map[string]bool)}
 	requestNumber := 0
 	openDocs := make(map[string]lspDocument)
 	pendingEdits := make(map[string]pendingAction)
@@ -136,7 +158,7 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 				capabilities["hoverProvider"] = true
 				capabilities["codeLensProvider"] = map[string]any{"resolveProvider": false}
 				capabilities["codeActionProvider"] = map[string]any{"codeActionKinds": []string{"quickfix"}}
-				capabilities["executeCommandProvider"] = map[string]any{"commands": []string{addFieldCommand, implementInterfaceCommand, testCommand}}
+				capabilities["executeCommandProvider"] = map[string]any{"commands": goCommands}
 			}
 			response = result(map[string]any{"capabilities": capabilities, "serverInfo": map[string]any{"name": "Go Package on Open"}})
 		case "textDocument/didOpen":
@@ -182,7 +204,9 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 			if !shuttingDown {
 				if action, ok := resolveAction(message.Params, openDocs, options, imports); ok {
 					requestNumber++
-					if len(action.inserts) == 0 && action.open != nil {
+					if action.run != nil {
+						runner.start(*action.run, openDocs)
+					} else if len(action.inserts) == 0 && action.open != nil {
 						if err := writeLSPMessage(output, showDocument(requestNumber, action.open)); err != nil {
 							return err
 						}
@@ -199,6 +223,7 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 			}
 		case "shutdown":
 			shuttingDown = true
+			cancel()
 			response = result(nil)
 		case "exit":
 			return nil
@@ -259,14 +284,19 @@ func goActions(doc lspDocument, docs map[string]lspDocument, options clientOptio
 		actions = testActions(files, path, active, docs, options)
 	}
 	if options.edit && command != testCommand {
-		fields := fieldCandidates(active.ast)
 		analysis := checkGoPackage(files, path, active, docs, imports)
 		if analysis.pkg != nil {
 			if command == "" || command == addFieldCommand {
-				actions = append(actions, addFieldFixes(analysis, fields)...)
+				actions = append(actions, addFieldFixes(analysis, fieldCandidates(active.ast))...)
 			}
 			if command == "" || command == implementInterfaceCommand {
 				actions = append(actions, implementInterfaces(analysis)...)
+			}
+			if command == "" || command == createMethodCommand {
+				actions = append(actions, createMethodActions(analysis, options.show)...)
+			}
+			if command == "" || command == fakeCommand {
+				actions = append(actions, fakeActions(analysis, docs, options)...)
 			}
 		}
 	}
@@ -332,7 +362,7 @@ func resolveAction(raw json.RawMessage, documents map[string]lspDocument, option
 		Arguments []actionTarget `json:"arguments"`
 	}
 	if json.Unmarshal(raw, &params) != nil || len(params.Arguments) != 1 ||
-		(params.Command != addFieldCommand && params.Command != implementInterfaceCommand && params.Command != testCommand) {
+		!slices.Contains(goCommands, params.Command) {
 		return goAction{}, false
 	}
 	target := params.Arguments[0]

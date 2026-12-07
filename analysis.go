@@ -213,3 +213,22 @@ func insertImports(files *token.FileSet, buffer goBuffer, declarations []string)
 	edit, _ := appendCode(buffer, strings.Join(declarations, "\n")+"\n")
 	return edit
 }
+
+// appendDeclaration adds a declaration and any imports, returning its new position.
+func appendDeclaration(files *token.FileSet, target goBuffer, imports []string, code string) ([]textInsert, lspPosition) {
+	if len(imports) > 0 && len(target.ast.Decls) == 0 {
+		sort.Strings(imports)
+		prefix := strings.Join(imports, "\n") + "\n\n"
+		edit, position := appendCode(target, prefix+code)
+		position.Line += strings.Count(prefix, "\n")
+		return []textInsert{edit}, position
+	}
+	edit, position := appendCode(target, code)
+	edits := []textInsert{edit}
+	if len(imports) > 0 {
+		importEdit := insertImports(files, target, imports)
+		edits = append(edits, importEdit)
+		position.Line += strings.Count(importEdit.text, "\n")
+	}
+	return edits, position
+}

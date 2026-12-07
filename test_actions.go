@@ -79,6 +79,13 @@ func testActions(files *token.FileSet, path string, active goBuffer, docs map[st
 				span: active.span(files, fn.Name),
 				open: &goLocation{target.doc.URI, target.position(files, test.Name.Pos())},
 			})
+			if uniqueRunnableTest(buffers, test) {
+				actions = append(actions, goAction{
+					commandID: testCommand, title: "Run test " + test.Name.Name,
+					span: active.span(files, fn.Name),
+					run:  &testRun{target.doc.URI, test.Name.Name},
+				})
+			}
 			continue
 		}
 		if destination != nil {
@@ -88,6 +95,18 @@ func testActions(files *token.FileSet, path string, active goBuffer, docs map[st
 		}
 	}
 	return actions
+}
+
+func uniqueRunnableTest(buffers []goBuffer, selected *ast.FuncDecl) bool {
+	for _, buffer := range buffers {
+		for _, decl := range buffer.ast.Decls {
+			if test, ok := decl.(*ast.FuncDecl); ok && test != selected && test.Name.Name == selected.Name.Name && isTestFunction(buffer.ast, test) {
+				// go test -run matches the name in both the package and its external tests.
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func findFunction(buffers []goBuffer, preferred string, match func(*ast.File, *ast.FuncDecl) bool) (goBuffer, *ast.FuncDecl) {
