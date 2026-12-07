@@ -1,0 +1,10 @@
+id = "go-package-on-open"
+name = "Go Package on Open"
+description = "Clickable Go fixes, interface stubs, test navigation, and Go Workbench icons."
+version = "0.6.0"
+schema_version = 1
+icon_themes = ["icon_themes/go-workbench.json", "icon_themes/go-workbench-ascii.json"]
+
+[language_servers.go-package-on-open]
+name = "Go Package on Open"
+languages = ["Go"]
