@@ -1,7 +1,7 @@
 id = "go-package-on-open"
 name = "Go Package on Open"
-description = "Clickable Go fixes, test fakes, test navigation and runs, and Go Workbench icons."
-version = "0.7.0"
+description = "Clickable Go navigation, refactorings, test generation and runs, and Go Workbench icons."
+version = "0.8.0"
 schema_version = 1
 repository = "https://github.com/unkabas/go-extension-for-zed"
 capabilities = [{ kind = "download_file", host = "github.com", path = ["unkabas", "go-extension-for-zed", "releases", "download", "*", "*"] }]

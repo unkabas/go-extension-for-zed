@@ -35,6 +35,10 @@ jobs:
           go test ./...
           go vet ./...
           timeout 90 python3 tests/smoke.py
+      - name: Verify workspace navigation
+        run: |
+          GOBIN="$RUNNER_TEMP/zed-go-tools" go install golang.org/x/tools/gopls@v0.24.0
+          ZED_GO_GOPLS="$RUNNER_TEMP/zed-go-tools/gopls" timeout 90 python3 tests/smoke.py
       - name: Build the Zed extension
         run: |
           rustup target add wasm32-wasip2

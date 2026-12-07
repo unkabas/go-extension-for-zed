@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,9 +27,17 @@ type testRunner struct {
 	output io.Writer
 	mu     sync.Mutex
 	active map[string]bool
+	failed map[testRun]bool
+	menu   *editorMenu
 }
 
-func (runner *testRunner) start(test testRun, documents map[string]lspDocument) {
+func (runner *testRunner) failedTest(test testRun) bool {
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	return runner.failed[test]
+}
+
+func (runner *testRunner) start(test testRun, documents map[string]lspDocument, refresh bool) {
 	dir := filepath.Dir(fileURIPath(test.uri))
 	runner.mu.Lock()
 	if runner.active[dir] {
@@ -39,9 +48,11 @@ func (runner *testRunner) start(test testRun, documents map[string]lspDocument) 
 	runner.active[dir] = true
 	runner.mu.Unlock()
 
+	root := navigationRoot(fileURIPath(test.uri))
 	buffers := make(map[string]string)
 	for path, document := range documents {
-		if filepath.Dir(path) == dir && strings.HasSuffix(path, ".go") {
+		rel, err := filepath.Rel(root, path)
+		if strings.HasSuffix(path, ".go") && (filepath.Dir(path) == dir || err == nil && filepath.IsLocal(rel)) {
 			buffers[path] = document.Text
 		}
 	}
@@ -51,6 +62,15 @@ func (runner *testRunner) start(test testRun, documents map[string]lspDocument) 
 		log, err := runGoTest(ctx, dir, test.name, buffers)
 		runner.mu.Lock()
 		delete(runner.active, dir)
+		changedStatus := runner.failed[test] != (err != nil)
+		if err != nil {
+			if runner.failed == nil {
+				runner.failed = make(map[testRun]bool)
+			}
+			runner.failed[test] = true
+		} else {
+			delete(runner.failed, test)
+		}
 		runner.mu.Unlock()
 		if runner.ctx.Err() != nil {
 			return
@@ -58,11 +78,23 @@ func (runner *testRunner) start(test testRun, documents map[string]lspDocument) 
 		if log != "" {
 			runner.notify("window/logMessage", 3, "go test "+test.name+"\n"+log)
 		}
+		if changedStatus && refresh {
+			runner.menu.refreshLenses()
+		}
 		if err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				runner.notify("window/showMessage", 1, test.name+": timed out.")
 			} else {
-				runner.notify("window/showMessage", 1, test.name+": "+testFailure(log, err))
+				message := test.name + ": " + testFailure(log, err)
+				if location, ok := firstFailureLocation(root, dir, log, buffers); ok {
+					runner.menu.prompt(message, []string{"Open failure", "Close"}, func(action string) {
+						if action == "Open failure" {
+							runner.menu.open(location)
+						}
+					})
+				} else {
+					runner.notify("window/showMessage", 1, message)
+				}
 			}
 			return
 		}
@@ -95,7 +127,7 @@ func runGoTest(ctx context.Context, dir, name string, buffers map[string]string)
 		if saved, err := os.ReadFile(path); err == nil && string(saved) == text {
 			continue
 		}
-		copyPath := filepath.Join(temp, filepath.Base(path))
+		copyPath := filepath.Join(temp, strconv.Itoa(len(replacements))+"-"+filepath.Base(path))
 		if err := os.WriteFile(copyPath, []byte(text), 0o600); err != nil {
 			return "", err
 		}
@@ -152,4 +184,53 @@ func testFailure(log string, err error) string {
 		}
 	}
 	return "failed. " + err.Error()
+}
+
+var failureSite = regexp.MustCompile(`^\s*([^:\n]+\.go):(\d+)(?::(\d+))?:`)
+
+func firstFailureLocation(root, dir, log string, buffers map[string]string) (goLocation, bool) {
+	for _, line := range strings.Split(log, "\n") {
+		match := failureSite.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		path := match[1]
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		path = filepath.Clean(path)
+		rel, err := filepath.Rel(root, path)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		text, open := buffers[path]
+		if !open {
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+				continue
+			}
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			text = string(saved)
+		}
+		lineNumber, err := strconv.Atoi(match[2])
+		if err != nil || lineNumber < 1 {
+			continue
+		}
+		position := lspPosition{Line: lineNumber - 1}
+		start, ok := offsetAt(text, position)
+		if !ok {
+			continue
+		}
+		if byteColumn, err := strconv.Atoi(match[3]); err == nil && byteColumn > 0 && start+byteColumn-1 <= len(text) {
+			actual := positionAt(text, start+byteColumn-1)
+			if actual.Line == position.Line {
+				position = actual
+			}
+		}
+		return goLocation{fileURI(path), position}, true
+	}
+	return goLocation{}, false
 }

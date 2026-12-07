@@ -176,7 +176,7 @@ func checkGoPackage(files *token.FileSet, path string, active goBuffer, docs map
 }
 
 // appendCode preserves the file and adds a declaration after its final line.
-func appendCode(buffer goBuffer, code string) (textInsert, lspPosition) {
+func appendCode(buffer goBuffer, code string) (goTextEdit, lspPosition) {
 	text := buffer.doc.Text
 	offset := len(text)
 	prefix := "\n\n"
@@ -185,11 +185,11 @@ func appendCode(buffer goBuffer, code string) (textInsert, lspPosition) {
 	} else if strings.HasSuffix(text, "\n") {
 		prefix = "\n"
 	}
-	return textInsert{positionAt(text, offset), prefix + code}, positionAt(text+prefix, offset+len(prefix))
+	return insertText(positionAt(text, offset), prefix+code), positionAt(text+prefix, offset+len(prefix))
 }
 
 // Add separate import declarations before the first declaration and its doc comment.
-func insertImports(files *token.FileSet, buffer goBuffer, declarations []string) textInsert {
+func insertImports(files *token.FileSet, buffer goBuffer, declarations []string) goTextEdit {
 	sort.Strings(declarations)
 	if len(buffer.ast.Decls) > 0 {
 		decl := buffer.ast.Decls[0]
@@ -206,29 +206,57 @@ func insertImports(files *token.FileSet, buffer goBuffer, declarations []string)
 		}
 		offset := files.PositionFor(pos, false).Offset
 		if line := strings.LastIndexByte(buffer.doc.Text[:offset], '\n') + 1; strings.TrimSpace(buffer.doc.Text[line:offset]) == "" && line > 0 {
-			return textInsert{positionAt(buffer.doc.Text, line), strings.Join(declarations, "\n") + "\n\n"}
+			return insertText(positionAt(buffer.doc.Text, line), strings.Join(declarations, "\n")+"\n\n")
 		}
-		return textInsert{buffer.position(files, pos), "\n\n" + strings.Join(declarations, "\n") + "\n\n"}
+		return insertText(buffer.position(files, pos), "\n\n"+strings.Join(declarations, "\n")+"\n\n")
 	}
 	edit, _ := appendCode(buffer, strings.Join(declarations, "\n")+"\n")
 	return edit
 }
 
 // appendDeclaration adds a declaration and any imports, returning its new position.
-func appendDeclaration(files *token.FileSet, target goBuffer, imports []string, code string) ([]textInsert, lspPosition) {
+func appendDeclaration(files *token.FileSet, target goBuffer, imports []string, code string) ([]goTextEdit, lspPosition) {
 	if len(imports) > 0 && len(target.ast.Decls) == 0 {
 		sort.Strings(imports)
 		prefix := strings.Join(imports, "\n") + "\n\n"
 		edit, position := appendCode(target, prefix+code)
 		position.Line += strings.Count(prefix, "\n")
-		return []textInsert{edit}, position
+		return []goTextEdit{edit}, position
 	}
 	edit, position := appendCode(target, code)
-	edits := []textInsert{edit}
+	edits := []goTextEdit{edit}
 	if len(imports) > 0 {
 		importEdit := insertImports(files, target, imports)
 		edits = append(edits, importEdit)
 		position.Line += strings.Count(importEdit.text, "\n")
 	}
 	return edits, position
+}
+
+func offsetAt(text string, position lspPosition) (int, bool) {
+	if position.Line < 0 || position.Character < 0 {
+		return 0, false
+	}
+	start := 0
+	for i := 0; i < position.Line; i++ {
+		line := strings.IndexByte(text[start:], '\n')
+		if line < 0 {
+			return 0, false
+		}
+		start += line + 1
+	}
+	units := 0
+	for offset, r := range text[start:] {
+		if units == position.Character {
+			return start + offset, true
+		}
+		if r == '\n' || units > position.Character {
+			return 0, false
+		}
+		units++
+		if r > 0xffff {
+			units++
+		}
+	}
+	return len(text), units == position.Character
 }

@@ -70,6 +70,22 @@ func testActions(files *token.FileSet, path string, active goBuffer, docs map[st
 		if name == "" {
 			continue
 		}
+		benchmarkName := "Benchmark" + strings.TrimPrefix(name, "Test")
+		benchTarget, benchmark := findFunction(buffers, preferred, func(file *ast.File, candidate *ast.FuncDecl) bool {
+			return candidate.Name.Name == benchmarkName && isTestingFunction(file, candidate, "B")
+		})
+		if benchmark != nil {
+			actions = append(actions, goAction{
+				commandID: testCommand, title: "Open benchmark " + benchmarkName,
+				span: active.span(files, fn.Name), quickFix: true, menuOnly: true,
+				open: &goLocation{benchTarget.doc.URI, benchTarget.position(files, benchmark.Name.Pos())},
+			})
+		} else if destination != nil {
+			if action, ok := destination.createAction(files, active, fn, benchmarkName, buffers, benchmarkStyle); ok {
+				actions = append(actions, action)
+			}
+		}
+
 		target, test := findFunction(buffers, preferred, func(file *ast.File, test *ast.FuncDecl) bool {
 			return (test.Name.Name == name || test.Name.Name == combinedTestName(fn, name)) && isTestFunction(file, test)
 		})
@@ -79,18 +95,30 @@ func testActions(files *token.FileSet, path string, active goBuffer, docs map[st
 				span: active.span(files, fn.Name),
 				open: &goLocation{target.doc.URI, target.position(files, test.Name.Pos())},
 			})
+			actions = append(actions, goAction{
+				commandID: testCommand, title: "Open " + test.Name.Name + " for debugging",
+				span: active.span(files, fn.Name), quickFix: true, menuOnly: true,
+				open: &goLocation{target.doc.URI, target.position(files, test.Name.Pos())},
+			})
 			if uniqueRunnableTest(buffers, test) {
+				job := testRun{target.doc.URI, test.Name.Name}
+				title := "Run test "
+				if options.runner != nil && options.runner.failedTest(job) {
+					title = "Rerun failed "
+				}
 				actions = append(actions, goAction{
-					commandID: testCommand, title: "Run test " + test.Name.Name,
-					span: active.span(files, fn.Name),
-					run:  &testRun{target.doc.URI, test.Name.Name},
+					commandID: testCommand, title: title + test.Name.Name,
+					span: active.span(files, fn.Name), quickFix: true,
+					run: &job,
 				})
 			}
 			continue
 		}
 		if destination != nil {
-			if action, ok := destination.createAction(files, active, fn, name, buffers); ok {
-				actions = append(actions, action)
+			for _, style := range []testStyle{simpleStyle, tableStyle} {
+				if action, ok := destination.createAction(files, active, fn, name, buffers, style); ok {
+					actions = append(actions, action)
+				}
 			}
 		}
 	}
@@ -210,8 +238,11 @@ func testingImport(file *ast.File) (string, bool) {
 }
 
 func isTestFunction(file *ast.File, fn *ast.FuncDecl) bool {
-	if fn.Recv != nil || fn.Name.Name == "TestMain" || !strings.HasPrefix(fn.Name.Name, "Test") ||
-		fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
+	return fn.Name.Name != "TestMain" && strings.HasPrefix(fn.Name.Name, "Test") && isTestingFunction(file, fn, "T")
+}
+
+func isTestingFunction(file *ast.File, fn *ast.FuncDecl, typ string) bool {
+	if fn.Recv != nil || fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
 		return false
 	}
 	param := fn.Type.Params.List[0]
@@ -222,12 +253,12 @@ func isTestFunction(file *ast.File, fn *ast.FuncDecl) bool {
 	name, imported := testingImport(file)
 	if name == "." {
 		ident, ok := pointer.X.(*ast.Ident)
-		return ok && ident.Name == "T"
+		return ok && ident.Name == typ
 	}
 	sel, ok := pointer.X.(*ast.SelectorExpr)
 	if ok {
 		ident, ok := sel.X.(*ast.Ident)
-		return imported && ok && ident.Name == name && sel.Sel.Name == "T"
+		return imported && ok && ident.Name == name && sel.Sel.Name == typ
 	}
 	return false
 }
@@ -293,7 +324,15 @@ func availableTestingName(buffers []goBuffer, pkg string) string {
 	return name
 }
 
-func (destination *testDestination) createAction(files *token.FileSet, active goBuffer, fn *ast.FuncDecl, name string, buffers []goBuffer) (goAction, bool) {
+type testStyle int
+
+const (
+	simpleStyle testStyle = iota
+	tableStyle
+	benchmarkStyle
+)
+
+func (destination *testDestination) createAction(files *token.FileSet, active goBuffer, fn *ast.FuncDecl, name string, buffers []goBuffer, style testStyle) (goAction, bool) {
 	var action goAction
 	pkg := active.ast.Name.Name
 	qualifier := destination.internalImport
@@ -314,17 +353,23 @@ func (destination *testDestination) createAction(files *token.FileSet, active go
 	target, path, create := destination.target, destination.path, destination.create
 	_, imported := testingImport(target.ast)
 
-	paramType := qualifier + ".T"
 	if qualifier == "." {
-		paramType = "T"
+		qualifier = ""
+	} else {
+		qualifier += "."
 	}
-	stub := fmt.Sprintf("func %s(t *%s) {\n\tt.Skip(%s)\n}\n", name, paramType, strconv.Quote("TODO: add test cases for "+fn.Name.Name))
-	action = goAction{commandID: testCommand, title: "Create test " + name,
-		span: active.span(files, fn.Name), uri: fileURI(path), create: create}
+	stub, title := testStub(fn.Name.Name, name, qualifier, style)
+	if qualifier == "" {
+		qualifier = "."
+	} else {
+		qualifier = strings.TrimSuffix(qualifier, ".")
+	}
+	action = goAction{commandID: testCommand, title: title,
+		span: active.span(files, fn.Name), uri: fileURI(path), create: create, quickFix: true}
 	var position lspPosition
 	if destination.needsHeader {
 		prefix := buildConstraints(active.ast) + "package " + pkg + "\n\n" + testingDeclaration(qualifier) + "\n\n"
-		action.inserts = []textInsert{{lspPosition{}, prefix + stub}}
+		action.edits = []goTextEdit{insertText(lspPosition{}, prefix+stub)}
 		position = positionAt(prefix, len(prefix))
 	} else {
 		if !imported && len(target.ast.Decls) == 0 {
@@ -332,10 +377,10 @@ func (destination *testDestination) createAction(files *token.FileSet, active go
 		}
 		insert, start := appendCode(target, stub)
 		position = start
-		action.inserts = []textInsert{insert}
+		action.edits = []goTextEdit{insert}
 		if !imported && len(target.ast.Decls) != 0 {
 			edit := insertImports(files, target, []string{testingDeclaration(qualifier)})
-			action.inserts = append(action.inserts, edit)
+			action.edits = append(action.edits, edit)
 			position.Line += strings.Count(edit.text, "\n")
 		} else if !imported {
 			position.Line += 2
@@ -345,6 +390,37 @@ func (destination *testDestination) createAction(files *token.FileSet, active go
 	position.Character = 1
 	action.open = &goLocation{action.uri, position}
 	return action, true
+}
+
+func testStub(subject, name, prefix string, style testStyle) (string, string) {
+	switch style {
+	case tableStyle:
+		return fmt.Sprintf(`func %s(t *%sT) {
+	t.Skip(%s)
+	tests := []struct {
+		name string
+	}{
+		{name: "first case"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *%sT) {
+			// TODO: exercise the case and check the result.
+		})
+	}
+}
+`, name, prefix, strconv.Quote("TODO: add test cases for "+subject), prefix), "Create table test " + name
+	case benchmarkStyle:
+		return fmt.Sprintf(`func %s(b *%sB) {
+	b.Skip(%s)
+	for i := 0; i < b.N; i++ {
+		// TODO: call the code being measured.
+	}
+}
+`, name, prefix, strconv.Quote("TODO: benchmark "+subject)), "Create benchmark " + name
+	default:
+		return fmt.Sprintf("func %s(t *%sT) {\n\tt.Skip(%s)\n}\n", name, prefix, strconv.Quote("TODO: add test cases for "+subject)), "Create test " + name
+	}
 }
 
 func declaresName(buffers []goBuffer, pkg, name string) bool {

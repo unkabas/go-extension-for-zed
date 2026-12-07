@@ -85,7 +85,7 @@ func fakeAction(analysis *goAnalysis, spec *ast.TypeSpec, iface *types.Interface
 	action.detail = "Create " + name + " with configurable responses and recorded calls."
 	action.uri = fileURI(path)
 	action.create = true
-	action.inserts = []textInsert{{lspPosition{}, code}}
+	action.edits = []goTextEdit{insertText(lspPosition{}, code)}
 	if options.show {
 		action.open = &goLocation{action.uri, position}
 	}

@@ -207,11 +207,11 @@ func implementInterface(analysis *goAnalysis, candidate interfaceCandidate) (goA
 		detail:    "Missing methods:\n" + strings.Join(missing, "\n"),
 		span:      analysis.active.span(analysis.files, candidate.expr),
 		uri:       target.doc.URI,
-		inserts:   []textInsert{insert},
+		edits:     []goTextEdit{insert},
 		quickFix:  true,
 	}
 	if len(imports.declarations) > 0 {
-		action.inserts = append(action.inserts, insertImports(analysis.files, target, imports.declarations))
+		action.edits = append(action.edits, insertImports(analysis.files, target, imports.declarations))
 	}
 	return action, true
 }

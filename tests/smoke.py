@@ -3,6 +3,7 @@
 import atexit
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -76,7 +77,10 @@ type Codec interface {
         binary = root / 'zed-go'
         subprocess.run(['go', 'build', '-trimpath', '-o', binary, '.'],
                        cwd=Path(__file__).resolve().parents[1], check=True)
-    p = subprocess.Popen([binary, 'lsp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    cache = root / 'gopls-cache'
+    cache.mkdir()
+    env = dict(os.environ, ZED_GO_GOPLS=os.environ.get('ZED_GO_GOPLS') or 'off', GOPLSCACHE=str(cache))
+    p = subprocess.Popen([binary, 'lsp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     atexit.register(p.kill)
     counter = 0
     refresh_count = 0
@@ -164,7 +168,8 @@ type Codec interface {
     init = result('initialize', {'capabilities': {'workspace': {
         'applyEdit': True, 'codeLens': {'refreshSupport': True},
         'workspaceEdit': {'documentChanges': True, 'resourceOperations': ['create']}},
-        'window': {'showDocument': {'support': True}}}})
+        'window': {'showDocument': {'support': True}},
+        'textDocument': {'completion': {'completionItem': {'snippetSupport': True}}}}})
     assert init['capabilities']['codeLensProvider'], init
     open_file(service)
     open_file(impl, 7)
@@ -305,6 +310,198 @@ func Probe(p *Postgres, ids []string) (User, error) {
         assert signature in preview['contents']['value'], preview
 
     assert refresh_count == 7, refresh_count
+
+    service.write_text(valid_source)
+    changed(service, 6)
+    workbench = root / 'workbench.go'
+    work_test = root / 'workbench_test.go'
+    workbench.write_text('''package repo
+
+type UserProfile struct {
+    UserID string `db:"user_id"`
+    Name string
+}
+
+type UserProfileDTO struct {
+    UserID string
+    Name string
+    Extra int
+}
+
+type WorkRepository interface { Fetch() (UserProfile, error) }
+type WorkStore struct{}
+func (WorkStore) Fetch() (UserProfile, error) { return UserProfile{}, nil }
+
+func Discard(s WorkStore) (UserProfile, error) {
+    user, _ := s.Fetch()
+    return user, nil
+}
+
+func Wrapped(e error) error {
+    if e != nil {
+        return e
+    }
+    return nil
+}
+
+func MakeInvoice(id int) any { return Invoice{ID: id, Total: 10} }
+func PrintInvoice(id int) (string, error) { return formatInvoice(id) }
+func ConvertBack() {}
+''')
+    open_file(workbench)
+    work_version = 1
+
+    def work_changed(text=None):
+        global work_version
+        work_version += 1
+        changed(workbench, work_version, text)
+
+    def click_edit(command, confirm=False, show=False):
+        ident = click(command)
+        msg = recv()
+        if confirm:
+            assert msg['method'] == 'window/showMessageRequest', msg
+            send(dict(id=msg['id'], result={'title': 'Apply'}))
+            msg = recv()
+        apply_edit(msg)
+        if show:
+            assert recv()['method'] == 'window/showDocument'
+        assert recv()['id'] == ident
+        work_changed()
+
+    def action_at(title, fragment, selection=None):
+        line = next(i for i, text in enumerate(workbench.read_text().splitlines()) if fragment in text)
+        character = workbench.read_text().splitlines()[line].index(fragment)
+        start = {'line': line, 'character': character}
+        end = {'line': line, 'character': character + (selection or 0)}
+        options = {'textDocument': {'uri': workbench.as_uri()}, 'range': {'start': start, 'end': end}, 'context': {'diagnostics': []}}
+        return next(action['command'] for action in result('textDocument/codeAction', options) if action['title'].startswith(title))
+
+    click_edit(match(workbench, 'Create struct Invoice'), show=True)
+    assert 'type Invoice struct' in workbench.read_text()
+    click_edit(match(workbench, 'Create function formatInvoice'), show=True)
+    assert 'func formatInvoice(id int) (string, error)' in workbench.read_text()
+    click_edit(match(workbench, 'Handle error'))
+    assert 'return UserProfile{}, err' in workbench.read_text()
+    click_edit(action_at('Wrap error', 'return e', len('return e')), show=True)
+    assert 'fmt.Errorf("add context: %w", e)' in workbench.read_text()
+
+    mapper = match(workbench, 'Generate mapper UserProfile → UserProfileDTO')
+    before_mapping = workbench.read_text()
+    ident = click(mapper)
+    warning = recv()
+    assert warning['method'] == 'window/showMessageRequest' and 'Extra' in warning['params']['message']
+    send(dict(id=warning['id'], result={'title': 'Cancel'}))
+    assert recv()['id'] == ident and workbench.read_text() == before_mapping
+    ident = click(mapper)
+    warning = recv()
+    work_changed()
+    send(dict(id=warning['id'], result={'title': 'Apply'}))
+    assert recv()['id'] == ident and workbench.read_text() == before_mapping
+    click_edit(match(workbench, 'Generate mapper UserProfile → UserProfileDTO'), confirm=True, show=True)
+    assert 'UserID: src.UserID' in workbench.read_text()
+
+    click_edit(action_at('Generate constructor NewUserProfile from selected fields', 'UserID string', len('UserID')),
+               confirm=True, show=True)
+    assert 'func NewUserProfile(userID string) *UserProfile' in workbench.read_text()
+    click_edit(next(command for title, command in lenses(workbench).items() if title == 'Add JSON tags to UserProfile'), confirm=True)
+    assert '`db:"user_id" json:"user_id"`' in workbench.read_text()
+
+    click_edit(match(workbench, 'Create table test TestConvertBack'), show=True)
+    assert 't.Run(tt.name' in work_test.read_text()
+    changed(work_test, 2)
+    click_edit(match(workbench, 'Create benchmark BenchmarkConvertBack'), show=True)
+    assert re.search(r'func BenchmarkConvertBack\(b \*[A-Za-z0-9_]+\.B\)', work_test.read_text()), work_test.read_text()
+    changed(work_test, 3)
+
+    for marker, expected in [('err.if', 'return UserProfile{}, err'), ('items.ra', 'range items')]:
+        snippet_text = workbench.read_text() + f"\nfunc Suggestions(err error, items []int) (UserProfile, error) {{\n    {marker}\n    return UserProfile{{}}, nil\n}}\n"
+        work_changed(snippet_text)
+        line = next(i for i, text in enumerate(snippet_text.splitlines()) if marker in text)
+        items = result('textDocument/completion', {'textDocument': {'uri': workbench.as_uri()},
+            'position': {'line': line, 'character': len(snippet_text.splitlines()[line])}})
+        assert items and any(expected in item['textEdit']['newText'] for item in items), (marker, items)
+    work_changed()
+
+    adapter = root / 'adapter'
+    adapter.mkdir()
+    (adapter / 'go.mod').write_text('module example.com/adapter\n\ngo 1.25.0\n')
+    external = adapter / 'adapter.go'
+    external.write_text('''package adapter
+import "example.com/repo"
+type External struct{}
+func (External) Fetch() (repo.UserProfile, error) { return repo.UserProfile{}, nil }
+func Call() error { return repo.Wrapped(nil) }
+''')
+    (root / 'go.work').write_text('go 1.25.0\n\nuse (\n .\n ./adapter\n)\n')
+    open_file(external)
+    external_overlay = external.read_text().replace('External', 'UnsavedExternal')
+    changed(external, 2, external_overlay)
+    using_gopls = os.environ.get('ZED_GO_GOPLS') not in (None, '', 'off')
+    nav = action_at('Implementations', 'WorkRepository')
+    ident = click(nav)
+    seen_reply, shown = False, False
+    while not (seen_reply and shown):
+        msg = recv()
+        if msg.get('id') == ident:
+            seen_reply = True
+        elif msg.get('method') == 'window/showMessageRequest':
+            actions = msg['params']['actions']
+            remote = [action for action in actions if 'adapter.go' in action['title']]
+            assert remote, actions
+            assert 'UnsavedExternal' in remote[0]['title'], actions
+            send(dict(id=msg['id'], result=remote[0]))
+        elif msg.get('method') == 'window/showDocument':
+            expected = external if using_gopls else workbench
+            assert msg['params']['uri'] == expected.as_uri(), msg
+            shown = True
+        else:
+            raise AssertionError(msg)
+
+    if using_gopls:
+        ident = click(action_at('Usages of Wrapped', 'Wrapped(e'))
+        seen_reply, shown = False, False
+        while not (seen_reply and shown):
+            msg = recv()
+            if msg.get('id') == ident:
+                seen_reply = True
+            else:
+                assert msg['method'] == 'window/showDocument' and msg['params']['uri'] == external.as_uri(), msg
+                shown = True
+
+    changed(test, 5, saved_test.replace('t.Skip("TODO: add test cases for New")', 't.Fatal("broken case")'))
+    ident = click(match(service, 'Run test TestNew'))
+    seen_reply, shown = False, False
+    while not (seen_reply and shown):
+        msg = recv()
+        if msg.get('id') == ident:
+            seen_reply = True
+        elif msg.get('method') == 'window/showMessageRequest':
+            assert 'broken case' in msg['params']['message'], msg
+            send(dict(id=msg['id'], result={'title': 'Open failure'}))
+        elif msg.get('method') == 'window/showDocument':
+            assert msg['params']['uri'] == test.as_uri(), msg
+            shown = True
+        elif msg.get('method') != 'window/logMessage':
+            raise AssertionError(msg)
+    retry = match(service, 'Rerun failed TestNew')
+    changed(test, 6, saved_test.replace('t.Skip("TODO: add test cases for New")', 't.Log("fixed case")'))
+    ident = click(retry)
+    received = set()
+    while received != {'reply', 'log', 'notification'}:
+        msg = recv()
+        if msg.get('id') == ident:
+            received.add('reply')
+        elif msg.get('method') == 'window/logMessage':
+            assert 'fixed case' in msg['params']['message'], msg
+            received.add('log')
+        elif msg.get('method') == 'window/showMessage':
+            assert msg['params']['message'] == 'TestNew: passed.', msg
+            received.add('notification')
+        else:
+            raise AssertionError(msg)
+    assert match(service, 'Run test TestNew')
+
     assert result('shutdown') is None
     send(dict(method='exit'))
     assert p.wait(timeout=5) == 0

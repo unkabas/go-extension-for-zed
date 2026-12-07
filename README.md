@@ -18,21 +18,29 @@ Open a Go project in Zed. The installer enables Code Lens and adds the extension
 
 ## What you can click
 
-| Action | Where it appears | What it does |
-| --- | --- | --- |
-| **Add Email string to User** | Above `User{Email: email}` or `user.Email = email` | Adds a missing field when its type can be resolved in the file that declares the struct. |
-| **Implement Repository on \*Postgres** | Above `return &Postgres{}`, `var _ Repository = &Postgres{}`, or a similar use | Generates missing methods with the interface's signatures in the file that declares the receiver. Hover over the usage to see the signatures first. |
-| **Create Find on Postgres** | Above a missing call such as `return repo.Find(ctx, id)` | Infers the signature, adds a method to the receiver's file, and opens it for editing. Hover to preview the signature. |
-| **Generate fake for Repository** | Above a named interface declaration | Creates a package-local fake in a test file with typed callbacks such as `FindFunc` and recorded arguments such as `FindCalls`. |
-| **Create test TestPostgres_Save** | Above a Go function or method without a matching test | Adds a skipped `testing.T` skeleton to the paired `_test.go` file and opens it at the test body. |
-| **Open test TestPostgres_Save** | Above a Go function or method with a matching test | Opens the matching test. **Open source** on the test takes you back. |
-| **Run test TestPostgres_Save** | Next to **Open test** | Runs just that test using open Go buffers in the same directory. The result appears in Zed, with output in the language-server log. |
+Open a Go file and use the Code Lens links above the relevant declarations and statements. Hover for details. Selected-field constructors and **Usages** are also available from Zed's code actions menu.
 
-The extension also inserts the `package` declaration when you open a new empty Go file. It looks at neighboring files and follows the package naming convention for tests. A new `main.go` in an empty directory gets a `main` function.
+| Action | Where to use it |
+| --- | --- |
+| **Implementations** / **Implements** | Navigate between interfaces and the types or methods that satisfy them. Choose a result when there are several. |
+| **Usages** | Use the code actions menu on a function, method or type declaration. Results show the filename and line. |
+| **Handle error** | Replace an ignored error in a short assignment such as `user, _ := repo.Find(id)`. The guard returns the zero values required by the enclosing function. |
+| **Wrap error** | Inside a checked error branch, wrap the returned error with `fmt.Errorf` and `%w`. Edit the context message at the cursor. |
+| **Add field**, **Create struct**, **Create function**, **Create method** | Generate a declaration from a literal or call when the required types are available. Hover to see the inferred signature. |
+| **Implement interface** / **Generate fake** | Generate missing methods on a concrete receiver or create a fake with typed callbacks and recorded arguments in a test file. |
+| **Generate constructor** | Generate a constructor for a struct. Select field names in the editor and use code actions to generate a constructor for those fields only. |
+| **Generate mapper** | Generate a mapper between same-package `User` and `UserDTO` types. The preview lists mapped fields and fields that need manual handling. |
+| **Add JSON tags** | Preview snake_case tags for eligible exported fields. Existing JSON tags and other tag keys are preserved. |
+| **Create test**, **Create table test**, **Create benchmark** | Add a skipped skeleton in the paired test file. |
+| **Open test**, **Run test**, **Rerun failed** | Navigate to or run a matching test from its source function. Use **Open failure** to jump to a reported source line. |
 
-Interface generation currently targets non-generic Go receivers declared in the same package as the usage. It skips existing methods that have conflicting signatures. Generated method bodies contain a `panic` placeholder. Test skeletons use `t.Skip` until you add assertions. Existing test navigation uses conventional names such as `TestSave` and `TestPostgres_Save`. Create Method requires a concrete, non-generic receiver in the same package and enough context to infer the results. For a short declaration, an immediate return of the new variables lets the action use the enclosing function's result types.
+For a keyboard-free debug flow, choose **Open TestName for debugging** in the source function's code actions. Then use **+** in Zed's Debugger panel to select the Go test, or use Zed's debug action in the test gutter. These actions use the installed Delve integration. Zed's built-in Go code actions also provide **Fill** for struct literals and **Rename** for symbols. [Go in Zed](https://zed.dev/docs/languages/go) · [Zed Debugger](https://zed.dev/docs/debugger)
 
-Configure a fake's callbacks before invoking the code under test, then inspect its call records after the calls finish. Variadic arguments are copied into the call record.
+Type `.iferr` after an error variable on its own line to get a typed error guard. Type `.range` after a slice, array, map, string or readable channel to expand it into a loop.
+
+Navigation uses `gopls` from PATH or Zed's standard cache when available, and includes open Go buffers in the workspace. The same-package navigation works with the Go server alone. Test runs use unsaved Go buffers in the package or workspace. Generated method bodies include a TODO placeholder, and fake callbacks should be configured before calling the fake.
+
+Opening a new empty Go file inserts its package declaration based on its directory. A new `main.go` in an empty directory gets a `main` function.
 
 ## Update
 
@@ -70,6 +78,7 @@ The full installer adds **Go: …** tasks for testing, running, vetting and lint
 go test ./...
 go vet ./...
 python3 tests/smoke.py
+ZED_GO_GOPLS="$(command -v gopls)" python3 tests/smoke.py
 python3 install.py --extension-only --dry-run
 ```
 

@@ -101,7 +101,7 @@ func candidateFix(candidate fieldCandidate, pkg *types.Package, info *types.Info
 		commandID: addFieldCommand,
 		title:     "Add " + candidate.name.Name + " " + typeText + " to " + named.Obj().Name(),
 		uri:       definition.doc.URI,
-		inserts:   []textInsert{{position, text}},
+		edits:     []goTextEdit{insertText(position, text)},
 		quickFix:  true,
 	}, true
 }

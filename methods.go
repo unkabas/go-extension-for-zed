@@ -57,7 +57,7 @@ func createMethodActions(analysis *goAnalysis, open bool) []goAction {
 		action := goAction{
 			commandID: createMethodCommand, title: "Create " + selector.Sel.Name + " on " + named.Obj().Name(),
 			detail: selector.Sel.Name + sig, span: analysis.active.span(analysis.files, selector.Sel),
-			uri: target.doc.URI, inserts: edits, quickFix: true,
+			uri: target.doc.URI, edits: edits, quickFix: true,
 		}
 		if open {
 			action.open = &goLocation{action.uri, lspPosition{Line: pos.Line + 1, Character: 1}}

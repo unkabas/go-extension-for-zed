@@ -35,27 +35,45 @@ const (
 	testCommand               = "go-package-on-open.test"
 	createMethodCommand       = "go-package-on-open.create-method"
 	fakeCommand               = "go-package-on-open.fake"
+	draftCommand              = "go-package-on-open.draft"
+	errorCommand              = "go-package-on-open.error"
+	structCommand             = "go-package-on-open.struct"
+	navigationCommand         = "go-package-on-open.navigate"
 )
 
-var goCommands = []string{addFieldCommand, implementInterfaceCommand, testCommand, createMethodCommand, fakeCommand}
+var goCommands = []string{
+	addFieldCommand, implementInterfaceCommand, testCommand, createMethodCommand, fakeCommand,
+	draftCommand, errorCommand, structCommand, navigationCommand,
+}
 
 type clientOptions struct {
-	edit    bool
-	create  bool
-	show    bool
-	refresh bool
+	edit            bool
+	create          bool
+	show            bool
+	refresh         bool
+	snippets        bool
+	navigation      bool
+	hasGopls        bool
+	selection       *lspRange
+	commandPosition *lspPosition
+	runner          *testRunner
 }
 
 type actionTarget struct {
-	URI      string      `json:"uri"`
-	Version  int         `json:"version"`
-	Position lspPosition `json:"position"`
-	Title    string      `json:"title"`
+	URI       string      `json:"uri"`
+	Version   int         `json:"version"`
+	Position  lspPosition `json:"position"`
+	Title     string      `json:"title"`
+	Selection *lspRange   `json:"selection,omitempty"`
 }
 
-type textInsert struct {
-	position lspPosition
-	text     string
+type goTextEdit struct {
+	span lspRange
+	text string
+}
+
+func insertText(position lspPosition, text string) goTextEdit {
+	return goTextEdit{lspRange{Start: position, End: position}, text}
 }
 
 type goLocation struct {
@@ -64,27 +82,36 @@ type goLocation struct {
 }
 
 type goAction struct {
-	commandID string
-	title     string
-	detail    string
-	span      lspRange
-	uri       string
-	inserts   []textInsert
-	quickFix  bool
-	create    bool
-	open      *goLocation
-	run       *testRun
+	commandID  string
+	title      string
+	detail     string
+	span       lspRange
+	uri        string
+	edits      []goTextEdit
+	quickFix   bool
+	create     bool
+	open       *goLocation
+	run        *testRun
+	preview    string
+	menuOnly   bool
+	selection  *lspRange
+	navigation *navigationQuery
 }
 
 func (action goAction) command(doc lspDocument) map[string]any {
 	return map[string]any{
 		"title": action.title, "command": action.commandID,
-		"arguments": []actionTarget{{doc.URI, doc.Version, action.span.Start, action.title}},
+		"arguments": []actionTarget{{doc.URI, doc.Version, action.span.Start, action.title, action.selection}},
 	}
 }
 
 type pendingAction struct {
 	command json.RawMessage
+	action  goAction
+}
+
+type pendingConfirmation struct {
+	request lspMessage
 	action  goAction
 }
 
@@ -104,12 +131,29 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 	output = &lockedWriter{Writer: output}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	runner := testRunner{ctx: ctx, output: output, active: make(map[string]bool)}
+	menu := editorMenu{ctx: ctx, output: output, gopls: findGopls(), pending: make(map[string]func(string))}
+	runner := testRunner{ctx: ctx, output: output, active: make(map[string]bool), menu: &menu}
 	requestNumber := 0
 	openDocs := make(map[string]lspDocument)
 	pendingEdits := make(map[string]pendingAction)
 	busyDocs := make(map[string]bool)
-	options := clientOptions{}
+	confirmations := make(map[string]pendingConfirmation)
+	options := clientOptions{hasGopls: menu.gopls != "", runner: &runner}
+	queueEdit := func(id json.RawMessage, action goAction) map[string]any {
+		path := fileURIPath(action.uri)
+		if len(action.edits) == 0 || busyDocs[path] {
+			return map[string]any{"id": id, "result": nil}
+		}
+		var version any
+		if doc, open := openDocs[path]; open {
+			version = doc.Version
+		}
+		requestNumber++
+		edit := workspaceEdit(requestNumber, action, version)
+		pendingEdits[edit["id"].(string)] = pendingAction{id, action}
+		busyDocs[path] = true
+		return edit
+	}
 	configureGoImporter()
 	imports := make(workspaceImports)
 	shuttingDown := false
@@ -139,6 +183,13 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 							ResourceOperations []string `json:"resourceOperations"`
 						} `json:"workspaceEdit"`
 					} `json:"workspace"`
+					TextDocument struct {
+						Completion struct {
+							CompletionItem struct {
+								SnippetSupport bool `json:"snippetSupport"`
+							} `json:"completionItem"`
+						} `json:"completion"`
+					} `json:"textDocument"`
 					Window struct {
 						ShowDocument struct {
 							Support bool `json:"support"`
@@ -151,6 +202,8 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 				options.edit = workspace.ApplyEdit && workspace.WorkspaceEdit.DocumentChanges
 				options.create = slices.Contains(workspace.WorkspaceEdit.ResourceOperations, "create")
 				options.show = params.Capabilities.Window.ShowDocument.Support
+				options.navigation = options.show
+				options.snippets = params.Capabilities.TextDocument.Completion.CompletionItem.SnippetSupport
 				options.refresh = workspace.CodeLens.RefreshSupport
 			}
 			capabilities := map[string]any{"textDocumentSync": map[string]any{"openClose": true, "change": 1}}
@@ -159,6 +212,9 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 				capabilities["codeLensProvider"] = map[string]any{"resolveProvider": false}
 				capabilities["codeActionProvider"] = map[string]any{"codeActionKinds": []string{"quickfix"}}
 				capabilities["executeCommandProvider"] = map[string]any{"commands": goCommands}
+			}
+			if options.snippets {
+				capabilities["completionProvider"] = map[string]any{"triggerCharacters": []string{"."}}
 			}
 			response = result(map[string]any{"capabilities": capabilities, "serverInfo": map[string]any{"name": "Go Package on Open"}})
 		case "textDocument/didOpen":
@@ -199,25 +255,32 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 			}
 		case "textDocument/codeLens", "textDocument/codeAction", "textDocument/hover":
 			response = result(documentActions(message, openDocs, options, imports, shuttingDown))
+		case "textDocument/completion":
+			response = result(nil)
+			if options.snippets && !shuttingDown {
+				response = result(postfixCompletions(message, openDocs, imports))
+			}
 		case "workspace/executeCommand":
 			response = result(nil)
 			if !shuttingDown {
 				if action, ok := resolveAction(message.Params, openDocs, options, imports); ok {
-					requestNumber++
-					if action.run != nil {
-						runner.start(*action.run, openDocs)
-					} else if len(action.inserts) == 0 && action.open != nil {
-						if err := writeLSPMessage(output, showDocument(requestNumber, action.open)); err != nil {
-							return err
-						}
-					} else if path := fileURIPath(action.uri); !busyDocs[path] {
-						var version any
-						if doc, open := openDocs[path]; open {
-							version = doc.Version
-						}
-						response = workspaceEdit(requestNumber, action, version)
-						pendingEdits[response["id"].(string)] = pendingAction{message.ID, action}
-						busyDocs[path] = true
+					switch {
+					case action.run != nil:
+						runner.start(*action.run, openDocs, options.refresh)
+					case action.navigation != nil:
+						menu.navigate(*action.navigation, openDocs)
+					case len(action.edits) == 0 && action.open != nil:
+						menu.open(*action.open)
+					case action.preview != "":
+						requestNumber++
+						id := fmt.Sprintf("go-confirm-%d", requestNumber)
+						confirmations[id] = pendingConfirmation{message, action}
+						response = map[string]any{"id": id, "method": "window/showMessageRequest", "params": map[string]any{
+							"type": 3, "message": action.title + "\n\n" + action.preview,
+							"actions": []map[string]string{{"title": "Apply"}, {"title": "Cancel"}},
+						}}
+					default:
+						response = queueEdit(message.ID, action)
 					}
 				}
 			}
@@ -230,7 +293,21 @@ func serveGoPackages(input io.Reader, output io.Writer) error {
 		default:
 			var id string
 			_ = json.Unmarshal(message.ID, &id)
-			if pending, ok := pendingEdits[id]; message.Method == "" && ok {
+			if pending, ok := confirmations[id]; message.Method == "" && ok {
+				delete(confirmations, id)
+				response = map[string]any{"id": pending.request.ID, "result": nil}
+				var chosen struct {
+					Title string `json:"title"`
+				}
+				if !shuttingDown && json.Unmarshal(message.Result, &chosen) == nil && chosen.Title == "Apply" {
+					if action, ok := resolveAction(pending.request.Params, openDocs, options, imports); ok &&
+						action.uri == pending.action.uri && action.create == pending.action.create && slices.Equal(action.edits, pending.action.edits) {
+						response = queueEdit(pending.request.ID, action)
+					}
+				}
+			} else if message.Method == "" && menu.handle(id, message.Result) {
+				continue
+			} else if pending, ok := pendingEdits[id]; message.Method == "" && ok {
 				delete(pendingEdits, id)
 				delete(busyDocs, fileURIPath(pending.action.uri))
 				var edit struct {
@@ -283,21 +360,37 @@ func goActions(doc lspDocument, docs map[string]lspDocument, options clientOptio
 	if options.show && (command == "" || command == testCommand) {
 		actions = testActions(files, path, active, docs, options)
 	}
-	if options.edit && command != testCommand {
-		analysis := checkGoPackage(files, path, active, docs, imports)
-		if analysis.pkg != nil {
-			if command == "" || command == addFieldCommand {
-				actions = append(actions, addFieldFixes(analysis, fieldCandidates(active.ast))...)
-			}
-			if command == "" || command == implementInterfaceCommand {
-				actions = append(actions, implementInterfaces(analysis)...)
-			}
-			if command == "" || command == createMethodCommand {
-				actions = append(actions, createMethodActions(analysis, options.show)...)
-			}
-			if command == "" || command == fakeCommand {
-				actions = append(actions, fakeActions(analysis, docs, options)...)
-			}
+	if !(options.edit || options.navigation) || command == testCommand {
+		return actions
+	}
+	analysis := checkGoPackage(files, path, active, docs, imports)
+	if analysis.pkg == nil {
+		return actions
+	}
+	if options.navigation && (command == "" || command == navigationCommand) {
+		actions = append(actions, navigationActions(analysis, options.hasGopls, options.commandPosition)...)
+	}
+	if options.edit {
+		if command == "" || command == addFieldCommand {
+			actions = append(actions, addFieldFixes(analysis, fieldCandidates(active.ast))...)
+		}
+		if command == "" || command == implementInterfaceCommand {
+			actions = append(actions, implementInterfaces(analysis)...)
+		}
+		if command == "" || command == createMethodCommand {
+			actions = append(actions, createMethodActions(analysis, options.show)...)
+		}
+		if command == "" || command == fakeCommand {
+			actions = append(actions, fakeActions(analysis, docs, options)...)
+		}
+		if command == "" || command == draftCommand {
+			actions = append(actions, draftingActions(analysis, options.show)...)
+		}
+		if command == "" || command == errorCommand {
+			actions = append(actions, errorActions(analysis, options.show)...)
+		}
+		if command == "" || command == structCommand {
+			actions = append(actions, structureActions(analysis, options)...)
 		}
 	}
 	return actions
@@ -329,19 +422,24 @@ func documentActions(message lspMessage, documents map[string]lspDocument, optio
 	if !open {
 		return empty
 	}
-	if message.Method != "textDocument/codeLens" {
+	if isHover {
 		options.show = false
+	}
+	if message.Method == "textDocument/codeAction" && beforePosition(params.Range.Start, params.Range.End) {
+		options.selection = &params.Range
 	}
 	for _, action := range goActions(doc, documents, options, imports, "") {
 		switch message.Method {
 		case "textDocument/codeLens":
-			actions = append(actions, map[string]any{"range": action.span, "command": action.command(doc)})
+			if !action.menuOnly {
+				actions = append(actions, map[string]any{"range": action.span, "command": action.command(doc)})
+			}
 		case "textDocument/codeAction":
 			if action.quickFix && !beforePosition(params.Range.End, action.span.Start) && !beforePosition(action.span.End, params.Range.Start) {
 				actions = append(actions, map[string]any{"title": action.title, "kind": "quickfix", "command": action.command(doc)})
 			}
 		case "textDocument/hover":
-			if !beforePosition(params.Position, action.span.Start) && beforePosition(params.Position, action.span.End) {
+			if !action.menuOnly && !beforePosition(params.Position, action.span.Start) && beforePosition(params.Position, action.span.End) {
 				content := action.title + ". Click the action above this line."
 				if action.detail != "" {
 					content += "\n\n" + action.detail
@@ -370,6 +468,7 @@ func resolveAction(raw json.RawMessage, documents map[string]lspDocument, option
 	if !ok || doc.Version != target.Version {
 		return goAction{}, false
 	}
+	options.selection, options.commandPosition = target.Selection, &target.Position
 	for _, action := range goActions(doc, documents, options, imports, params.Command) {
 		if action.span.Start == target.Position && action.title == target.Title {
 			return action, true
@@ -396,7 +495,7 @@ func packageEdit(doc lspDocument, requestNumber int) map[string]any {
 		return nil
 	}
 	action := goAction{title: "Insert Go package declaration", uri: doc.URI,
-		inserts: []textInsert{{lspPosition{}, goFileBody(packageName, starter)}}}
+		edits: []goTextEdit{insertText(lspPosition{}, goFileBody(packageName, starter))}}
 	return workspaceEdit(requestNumber, action, doc.Version)
 }
 
@@ -406,9 +505,9 @@ func workspaceEdit(requestNumber int, action goAction, version any) map[string]a
 		changes = append(changes, map[string]any{"kind": "create", "uri": action.uri})
 	}
 	var edits []any
-	for _, insert := range action.inserts {
+	for _, insert := range action.edits {
 		edits = append(edits, map[string]any{
-			"range":   lspRange{Start: insert.position, End: insert.position},
+			"range":   insert.span,
 			"newText": insert.text,
 		})
 	}
